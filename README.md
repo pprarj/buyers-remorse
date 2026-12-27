@@ -51,8 +51,10 @@ With STB Hotkey System, Ctrl as a modifier also assigns a hotkey there; pick ano
 
 ## License
 
-No license has been chosen yet. One will be added before the first outside
-contribution is accepted. Until then all rights are reserved.
+Buyer's Remorse is released under the GNU General Public License v3.0 (GPL-3.0). See [LICENSE](LICENSE).
+
+The DLL links [CommonLibSSE-NG](https://github.com/alandtse/CommonLibVR), which is GPL-3.0-or-later
+with its own exceptions; the exact version is the submodule under `plugin-skse/extern/`.
 
 ## What is in this repository, and what is not
 
