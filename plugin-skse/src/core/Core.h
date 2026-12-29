@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace BR::Core
@@ -85,6 +86,8 @@ namespace BR::Core
 		Speech             before;
 		float              gain = 0.0f;
 		bool               gainKnown = false;
+		bool               grid = false;  // seen in the Grid Inventory screen
+		std::int32_t       chestGold = 0;  // grid only: what the chest gained or lost
 	};
 
 	// Turns container events seen with the barter menu open into trades.
@@ -111,6 +114,42 @@ namespace BR::Core
 	private:
 		std::optional<Event> item_;
 		std::optional<Event> gold_;
+	};
+
+	// Trades of the Grid Inventory vendor screen. There the item moves between the
+	// player and a container, and the gold is two events against no container: one
+	// on the player and one on the vendor's chest, both after the item.
+	class GridAssembler
+	{
+	public:
+		// An item that comes from no container is never a purchase here.
+		static bool IsTradeEvent(const Event& a_event);
+
+		// True when an item is already waiting: it must be settled before a_event.
+		bool NeedsSettle(const Event& a_event) const { return a_event.base != kGold && item_.has_value(); }
+
+		// Gold seen with no item waiting belongs to no trade: it is set aside.
+		void Add(const Event& a_event);
+
+		// The gold set aside, taken once.
+		std::vector<Event> TakeLoose() { return std::exchange(loose_, {}); }
+
+		// The gold of the trade is what the player paid or received; the chest
+		// comes from the chest's own gold event, never from the item's.
+		std::optional<Trade> Settle();
+
+		bool Empty() const { return !item_ && loose_.empty(); }
+		void Clear();
+
+	private:
+		void Drop();  // the pending trade only
+
+		std::vector<Event>   loose_;
+		std::optional<Event> item_;
+		std::int32_t         paid_ = 0;
+		std::int32_t         received_ = 0;
+		std::optional<Event> chestIn_;
+		std::optional<Event> chestOut_;
 	};
 
 	// Gold that arrived after its trade was recorded completes that trade.
@@ -145,6 +184,98 @@ namespace BR::Core
 
 	private:
 		std::map<FormID, std::vector<Trade>> trades_;
+	};
+
+	// Whether what the grid moved had an item behind it.
+	enum class Backing
+	{
+		kBacked,   // an ordinary trade, or gold that is none of our business
+		kDoubt,    // looks wrong but cannot be told apart: left alone
+		kUnbacked  // gold paid for items that did not move: take it back
+	};
+
+	struct Finding
+	{
+		Backing backing = Backing::kBacked;
+		Trade   reversal;  // only for kUnbacked; count is what really moved
+	};
+
+	// The trades undone in this grid session. A quantity or confirmation box left
+	// open over an undo, or an item held on the cursor, still moves the gold when
+	// confirmed, for items that are no longer there.
+	class Undone
+	{
+	public:
+		// a_chest: the vendor's chest (0: not known); a_held: the player's total
+		// of the item after the undo.
+		void Add(const Trade& a_trade, FormID a_chest, std::int32_t a_held);
+
+		bool                Armed() const { return !entries_.empty(); }
+		std::vector<FormID> Bases() const;
+		void                SetHeld(FormID a_base, std::int32_t a_held);
+
+		// An item that reached or left the player outside any trade.
+		void Shift(const Event& a_event);
+
+		// A trade was recorded. With no gold at all, its gold may be on the way.
+		void Traded(const Trade& a_trade) { unpaid_ = a_trade.gold == 0 && a_trade.chestGold == 0; }
+
+		// Gold that came with no item at all.
+		Finding CheckGold(const std::vector<Event>& a_loose, FormID a_knownChest) const;
+
+		// A trade with an item; a_held: the player's total of it now.
+		Finding CheckTrade(const Trade& a_trade, std::int32_t a_held) const;
+
+		void Clear();
+
+	private:
+		struct Entry
+		{
+			FormID       base = 0;
+			bool         sale = false;
+			std::int32_t count = 0;
+			std::int32_t gold = 0;
+			FormID       chest = 0;
+			std::int32_t held = 0;
+		};
+
+		std::vector<Entry> entries_;  // newest last
+		bool               unpaid_ = false;
+	};
+
+	// Grid screen, keyboard only: its search field cannot be seen, so the undo
+	// key waits a moment and gives up when other typing is going on.
+	inline constexpr std::int64_t kTypingWaitMs = 350;
+	inline constexpr std::int64_t kTypingQuietMs = 1000;
+
+	// Letters, digits, space, backspace and delete.
+	bool IsTypingKey(std::uint32_t a_scanCode);
+
+	class TypingGate
+	{
+	public:
+		// A typing key other than a press of the undo key.
+		void Typed(std::int64_t a_ms)
+		{
+			last_ = a_ms;
+			++count_;
+		}
+
+		// The undo key was pressed. Empty: somebody is typing, drop the press.
+		// Otherwise the ticket to give Confirm after the wait.
+		std::optional<std::uint64_t> Press(std::int64_t a_ms) const
+		{
+			if (last_ && a_ms - *last_ <= kTypingQuietMs) {
+				return std::nullopt;
+			}
+			return count_;
+		}
+
+		bool Confirm(std::uint64_t a_ticket) const { return a_ticket == count_; }
+
+	private:
+		std::optional<std::int64_t> last_;
+		std::uint64_t               count_ = 0;
 	};
 
 	// An interior is its own place; exterior cells of one worldspace are one.

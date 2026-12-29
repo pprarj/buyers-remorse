@@ -4,6 +4,8 @@
 #include "core/Core.h"
 
 #include <cstdio>
+#include <optional>
+#include <vector>
 
 using namespace BR::Core;
 
@@ -391,9 +393,300 @@ namespace
 	}
 }
 
+namespace
+{
+	constexpr FormID kShopkeeper = 0x1A6A4;
+	constexpr FormID kCoin = 0xFE000800;  // a coin item drawn for the gold
+
+	std::optional<Trade> Feed(GridAssembler& a_grid, const std::vector<Event>& a_events,
+		std::vector<Trade>& a_done)
+	{
+		for (const auto& event : a_events) {
+			if (!GridAssembler::IsTradeEvent(event)) {
+				continue;
+			}
+			if (a_grid.NeedsSettle(event)) {
+				a_done.push_back(*a_grid.Settle());
+			}
+			a_grid.Add(event);
+		}
+		auto last = a_grid.Settle();
+		if (last) {
+			a_done.push_back(*last);
+		}
+		return last;
+	}
+
+	void GridTrades()
+	{
+		GridAssembler      g;
+		std::vector<Trade> done;
+
+		// Purchase from the chest.
+		auto t = Feed(g, { { kChest, kPlayer, kSword, 1 }, { kPlayer, 0, kGold, 10 }, { 0, kChest, kGold, 10 } }, done);
+		CHECK(t && t->grid && !t->sale && t->other == kChest && t->gold == 10 && t->goldOther == kChest);
+		CHECK(t && t->chestGold == 10);
+		CHECK(g.Empty());
+
+		// Purchase of something the shopkeeper holds: the gold is the chest's.
+		t = Feed(g, { { kShopkeeper, kPlayer, kSword, 1 }, { kPlayer, 0, kGold, 8 }, { 0, kChest, kGold, 8 } }, done);
+		CHECK(t && t->other == kShopkeeper && t->goldOther == kChest && t->gold == 8);
+		auto plan = Route(*t, 0);
+		CHECK(plan.itemTo == kShopkeeper && plan.goldFrom == kChest && plan.goldTo == kPlayer);
+
+		// Sale.
+		t = Feed(g, { { kPlayer, kChest, kSword, 2 }, { 0, kPlayer, kGold, 6 }, { kChest, 0, kGold, 6 } }, done);
+		CHECK(t && t->sale && t->other == kChest && t->count == 2 && t->gold == 6 && t->goldOther == kChest);
+		plan = Route(*t, 0);
+		CHECK(plan.itemFrom == kChest && plan.goldFrom == kPlayer && plan.goldTo == kChest);
+
+		// Several trades in one step.
+		done.clear();
+		Feed(g,
+			{ { kChest, kPlayer, kSword, 1 }, { kPlayer, 0, kGold, 10 }, { 0, kChest, kGold, 10 },
+				{ kPlayer, kChest, kSword, 1 }, { 0, kPlayer, kGold, 4 }, { kChest, 0, kGold, 4 } },
+			done);
+		CHECK(done.size() == 2);
+		CHECK(done.size() == 2 && !done[0].sale && done[0].gold == 10 && done[1].sale && done[1].gold == 4);
+
+		// Coin items in the middle: from nothing is never a purchase.
+		CHECK(!GridAssembler::IsTradeEvent({ 0, kPlayer, kCoin, 5 }));
+		CHECK(!GridAssembler::IsTradeEvent({ kPlayer, 0, kCoin, 5 }));
+		done.clear();
+		Feed(g,
+			{ { kChest, kPlayer, kSword, 1 }, { kPlayer, 0, kGold, 10 }, { 0, kPlayer, kCoin, 2 },
+				{ 0, kChest, kGold, 10 }, { kPlayer, 0, kCoin, 1 } },
+			done);
+		CHECK(done.size() == 1 && done[0].base == kSword && done[0].gold == 10 && done[0].goldOther == kChest);
+
+		// Price 0: no gold events, and the item goes back with no chest known.
+		t = Feed(g, { { kShopkeeper, kPlayer, kSword, 1 } }, done);
+		CHECK(t && t->gold == 0 && t->goldOther == 0);
+		plan = Route(*t, 0);
+		CHECK(plan.refusal == Refusal::kNone && plan.gold == 0 && plan.itemTo == kShopkeeper);
+
+		// Gold with no item waiting is dropped and does not reach the next trade.
+		done.clear();
+		t = Feed(g, { { kPlayer, 0, kGold, 99 }, { kChest, kPlayer, kSword, 1 } }, done);
+		CHECK(t && t->gold == 0);
+
+		// An item leaving for no container, a potion used, is not a trade.
+		CHECK(!GridAssembler::IsTradeEvent({ kPlayer, 0, kSword, 1 }));
+		CHECK(!GridAssembler::IsTradeEvent({ 0, kPlayer, kSword, 1 }));
+		CHECK(!GridAssembler::IsTradeEvent({ kPlayer, kChest, kGold, 1 }));
+	}
+
+	void GridLegs()
+	{
+		GridAssembler      g;
+		std::vector<Trade> done;
+
+		// The legs differ: what the player paid is kept.
+		auto t = Feed(g, { { kChest, kPlayer, kSword, 1 }, { kPlayer, 0, kGold, 10 }, { 0, kChest, kGold, 7 } }, done);
+		CHECK(t && t->gold == 10 && t->chestGold == 7 && t->goldOther == kChest);
+
+		// The player's leg is missing: nothing was paid.
+		t = Feed(g, { { kChest, kPlayer, kSword, 1 }, { 0, kChest, kGold, 7 } }, done);
+		CHECK(t && t->gold == 0 && t->chestGold == 7);
+
+		// The chest's leg is missing: without a known chest the undo is refused,
+		// even when the item's side is known.
+		t = Feed(g, { { kShopkeeper, kPlayer, kSword, 1 }, { kPlayer, 0, kGold, 10 } }, done);
+		CHECK(t && t->gold == 10 && t->goldOther == 0);
+		CHECK(Route(*t, 0).refusal == Refusal::kNoDestination);
+		const auto plan = Route(*t, kChest);
+		CHECK(plan.refusal == Refusal::kNone && plan.goldFrom == kChest && plan.itemTo == kShopkeeper);
+
+		// The same for a sale.
+		t = Feed(g, { { kPlayer, kChest, kSword, 1 }, { 0, kPlayer, kGold, 5 } }, done);
+		CHECK(t && t->sale && t->gold == 5 && Route(*t, 0).refusal == Refusal::kNoDestination);
+	}
+}
+
+namespace
+{
+	// An undone purchase (or sale) of a_count swords for a_gold, the player now
+	// holding a_held of them.
+	Undone AfterUndoOf(bool a_sale, std::int32_t a_count, std::int32_t a_gold, std::int32_t a_held)
+	{
+		Trade t = Sale(a_count, a_gold);
+		t.sale = a_sale;
+		t.grid = true;
+		Undone u;
+		u.Add(t, kChest, a_held);
+		return u;
+	}
+
+	// One step of the grid: what a_events leave behind.
+	std::pair<std::vector<Event>, std::optional<Trade>> Step(const std::vector<Event>& a_events)
+	{
+		GridAssembler g;
+		for (const auto& event : a_events) {
+			if (GridAssembler::IsTradeEvent(event)) {
+				g.Add(event);
+			}
+		}
+		auto trade = g.Settle();
+		return { g.TakeLoose(), trade };
+	}
+
+	void Unbacked()
+	{
+		const std::vector<Event> phantomSale{ { 0, kPlayer, kGold, 5 }, { kChest, 0, kGold, 5 } };
+		const std::vector<Event> phantomBuy{ { kPlayer, 0, kGold, 40 }, { 0, kChest, kGold, 40 } };
+
+		// Gold alone is set aside, never merged into a later trade.
+		auto [loose, trade] = Step(phantomSale);
+		CHECK(loose.size() == 2 && !trade);
+		GridAssembler g;
+		g.Add(phantomSale[0]);
+		CHECK(!g.Empty());
+		g.Add({ kChest, kPlayer, kSword, 1 });
+		auto next = g.Settle();
+		CHECK(next && next->gold == 0 && g.TakeLoose().size() == 1 && g.Empty());
+
+		// No undo before: nothing happens.
+		CHECK(Undone{}.CheckGold(phantomSale, kChest).backing == Backing::kBacked);
+		CHECK(Undone{}.CheckGold(phantomBuy, kChest).backing == Backing::kBacked);
+
+		// Case A, both ways: a sale box after an undone purchase, and a purchase
+		// box after an undone sale.
+		auto bought = AfterUndoOf(false, 1, 40, 0);
+		auto found = bought.CheckGold(phantomSale, kChest);
+		CHECK(found.backing == Backing::kUnbacked && found.reversal.sale && found.reversal.gold == 5);
+		CHECK(found.reversal.count == 0 && found.reversal.base == kSword);
+		auto plan = Route(found.reversal, 0);
+		CHECK(plan.refusal == Refusal::kNone && plan.goldFrom == kPlayer && plan.goldTo == kChest);
+		auto sold = AfterUndoOf(true, 1, 5, 1);
+		found = sold.CheckGold(phantomBuy, kChest);
+		CHECK(found.backing == Backing::kUnbacked && !found.reversal.sale && found.reversal.gold == 40);
+		plan = Route(found.reversal, 0);
+		CHECK(plan.goldFrom == kChest && plan.goldTo == kPlayer);
+
+		// Two confirmations in a row, in separate moments or in the same one.
+		CHECK(bought.CheckGold(phantomSale, kChest).backing == Backing::kUnbacked);
+		CHECK(bought.CheckGold(phantomSale, kChest).backing == Backing::kUnbacked);
+		auto twice = phantomSale;
+		twice.insert(twice.end(), phantomSale.begin(), phantomSale.end());
+		found = bought.CheckGold(twice, kChest);
+		CHECK(found.backing == Backing::kUnbacked && found.reversal.gold == 10);
+
+		// One leg only, or legs that differ: left alone. So is any other gold:
+		// a purse, a script, coins.
+		CHECK(bought.CheckGold({ { 0, kPlayer, kGold, 5 } }, kChest).backing == Backing::kDoubt);
+		CHECK(bought.CheckGold({ { kChest, 0, kGold, 5 } }, kChest).backing == Backing::kDoubt);
+		CHECK(bought.CheckGold({ { kPlayer, 0, kGold, 100 } }, kChest).backing == Backing::kDoubt);
+		CHECK(bought.CheckGold({ { 0, kPlayer, kGold, 5 }, { kChest, 0, kGold, 4 } }, kChest).backing ==
+			  Backing::kDoubt);
+		CHECK(!GridAssembler::IsTradeEvent({ 0, kPlayer, kCoin, 3 }));
+		CHECK(Step({ { 0, kPlayer, kCoin, 3 }, { kPlayer, 0, kCoin, 3 } }).first.empty());
+
+		// The same direction as the undone trade, or another chest: left alone.
+		CHECK(bought.CheckGold(phantomBuy, kChest).backing == Backing::kDoubt);
+		CHECK(bought.CheckGold({ { 0, kPlayer, kGold, 5 }, { kShopkeeper, 0, kGold, 5 } }, kChest).backing ==
+			  Backing::kDoubt);
+
+		// The trade just recorded had no gold: it may still be coming.
+		auto late = AfterUndoOf(false, 1, 40, 0);
+		Trade free = Sale(1, 0);
+		free.sale = false;
+		late.Traded(free);
+		CHECK(late.CheckGold(phantomBuy, kChest).backing == Backing::kDoubt);
+		CHECK(late.CheckGold(phantomSale, kChest).backing == Backing::kDoubt);
+
+		// Case B: the event says one left and the player's total did not move.
+		Trade t = Sale(1, 5);
+		t.grid = true;
+		t.chestGold = 5;
+		found = bought.CheckTrade(t, 0);
+		CHECK(found.backing == Backing::kUnbacked && found.reversal.count == 0 && found.reversal.gold == 5);
+		// Three asked, one there: it comes back with all the gold.
+		auto three = AfterUndoOf(false, 3, 120, 1);
+		t = Sale(3, 15);
+		t.chestGold = 15;
+		found = three.CheckTrade(t, 0);
+		CHECK(found.backing == Backing::kUnbacked && found.reversal.count == 1 && found.reversal.gold == 15);
+		// The game reports what left, but at more per unit than the purchase.
+		t = Sale(1, 50);
+		t.chestGold = 50;
+		CHECK(three.CheckTrade(t, 0).backing == Backing::kUnbacked);
+		// The same with legs that differ: left alone.
+		t.chestGold = 49;
+		CHECK(three.CheckTrade(t, 0).backing == Backing::kDoubt);
+		// A special copy may be worth that much.
+		t.chestGold = 50;
+		t.moved = { { Tempered(), 1 } };
+		CHECK(three.CheckTrade(t, 0).backing == Backing::kBacked);
+
+		// An extra copy in the inventory: the sale is real and stays.
+		t = Sale(1, 5);
+		t.chestGold = 5;
+		CHECK(AfterUndoOf(false, 1, 40, 1).CheckTrade(t, 0).backing == Backing::kBacked);
+		CHECK(three.CheckTrade(t, 0).backing == Backing::kBacked);
+
+		// Buying after undoing a sale costs more per unit than the sale paid:
+		// that alone is no reason.
+		Trade buy = Sale(1, 40);
+		buy.sale = false;
+		buy.chestGold = 40;
+		auto soldThree = AfterUndoOf(true, 3, 15, 3);
+		CHECK(soldThree.CheckTrade(buy, 4).backing == Backing::kBacked);
+		// But nothing arriving is.
+		CHECK(soldThree.CheckTrade(buy, 3).backing == Backing::kUnbacked);
+
+		// Another item is nobody's business.
+		t = Sale(1, 5);
+		t.base = kSword + 1;
+		t.chestGold = 5;
+		CHECK(bought.CheckTrade(t, 0).backing == Backing::kBacked);
+
+		// An item gained outside a trade does not make the next sale look empty.
+		auto gained = AfterUndoOf(false, 1, 40, 0);
+		gained.Shift({ 0, kPlayer, kSword, 1 });
+		t = Sale(1, 5);
+		t.chestGold = 5;
+		CHECK(gained.CheckTrade(t, 0).backing == Backing::kBacked);
+
+		// The session ends: forgotten.
+		bought.Clear();
+		CHECK(!bought.Armed() && bought.CheckGold(phantomSale, kChest).backing == Backing::kBacked);
+	}
+
+	void Typing()
+	{
+		TypingGate gate;
+		auto ticket = gate.Press(5000);
+		CHECK(ticket && gate.Confirm(*ticket));
+		// Another letter during the wait.
+		ticket = gate.Press(6000);
+		gate.Typed(6100);
+		CHECK(ticket && !gate.Confirm(*ticket));
+		// A letter up to one second before.
+		CHECK(!gate.Press(6200));
+		CHECK(!gate.Press(7100));
+		CHECK(gate.Press(7101).has_value());
+		// The undo key pressed again is not typing.
+		TypingGate twice;
+		const auto first = twice.Press(100);
+		const auto second = twice.Press(200);
+		CHECK(first && second && twice.Confirm(*first) && twice.Confirm(*second));
+		// Letters, digits, space and erasing type; the rest does not.
+		for (const std::uint32_t code : { 0x02u, 0x0Bu, 0x0Eu, 0x10u, 0x19u, 0x1Eu, 0x2Cu, 0x32u, 0x39u, 0x52u, 0xD3u }) {
+			CHECK(IsTypingKey(code));
+		}
+		for (const std::uint32_t code : { 0x01u, 0x0Fu, 0x1Cu, 0x1Du, 0x2Au, 0x3Bu, 0x4Au, 0xC8u }) {
+			CHECK(!IsTypingKey(code));
+		}
+	}
+}
+
 int main()
 {
 	Recording();
+	GridTrades();
+	GridLegs();
+	Unbacked();
+	Typing();
 	Undoing();
 	Instances();
 	ChestWithSameItem();

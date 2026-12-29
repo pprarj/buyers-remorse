@@ -119,6 +119,222 @@ namespace BR::Core
 		gold_.reset();
 	}
 
+	bool GridAssembler::IsTradeEvent(const Event& a_event)
+	{
+		if (a_event.count <= 0 || a_event.from == a_event.to) {
+			return false;
+		}
+		if (a_event.base == kGold) {
+			return a_event.from == 0 || a_event.to == 0;
+		}
+		return (a_event.to == kPlayer && a_event.from != 0) || (a_event.from == kPlayer && a_event.to != 0);
+	}
+
+	void GridAssembler::Add(const Event& a_event)
+	{
+		if (a_event.base != kGold) {
+			Drop();
+			item_ = a_event;
+			return;
+		}
+		if (!item_) {
+			loose_.push_back(a_event);
+			return;
+		}
+		if (a_event.from == kPlayer) {
+			paid_ += a_event.count;
+		} else if (a_event.to == kPlayer) {
+			received_ += a_event.count;
+		} else {
+			auto& leg = a_event.from == 0 ? chestIn_ : chestOut_;
+			const auto before = leg && leg->from == a_event.from && leg->to == a_event.to ? leg->count : 0;
+			leg = a_event;
+			leg->count += before;
+		}
+	}
+
+	std::optional<Trade> GridAssembler::Settle()
+	{
+		if (!item_) {
+			return std::nullopt;
+		}
+		Trade trade;
+		trade.grid = true;
+		trade.sale = item_->from == kPlayer;
+		trade.base = item_->base;
+		trade.count = item_->count;
+		trade.other = trade.sale ? item_->to : item_->from;
+		trade.gold = trade.sale ? received_ : paid_;
+		if (const auto& chest = trade.sale ? chestOut_ : chestIn_) {
+			trade.goldOther = trade.sale ? chest->from : chest->to;
+			trade.chestGold = chest->count;
+		}
+		Drop();
+		return trade;
+	}
+
+	void GridAssembler::Clear()
+	{
+		Drop();
+		loose_.clear();
+	}
+
+	void GridAssembler::Drop()
+	{
+		item_.reset();
+		chestIn_.reset();
+		chestOut_.reset();
+		paid_ = 0;
+		received_ = 0;
+	}
+
+	void Undone::Add(const Trade& a_trade, FormID a_chest, std::int32_t a_held)
+	{
+		Entry entry{ a_trade.base, a_trade.sale, a_trade.count, a_trade.gold, a_chest, a_held };
+		const auto it = std::ranges::find_if(entries_, [&](const Entry& a_old) {
+			return a_old.base == entry.base && a_old.sale == entry.sale;
+		});
+		// One box can cover what two undos gave back.
+		if (it != entries_.end()) {
+			entry.count += it->count;
+			entry.gold += it->gold;
+			entry.chest = entry.chest ? entry.chest : it->chest;
+			entries_.erase(it);
+		}
+		entries_.push_back(entry);
+		SetHeld(a_trade.base, a_held);
+		unpaid_ = false;
+	}
+
+	std::vector<FormID> Undone::Bases() const
+	{
+		std::vector<FormID> out;
+		for (const auto& entry : entries_) {
+			out.push_back(entry.base);
+		}
+		return out;
+	}
+
+	void Undone::SetHeld(FormID a_base, std::int32_t a_held)
+	{
+		for (auto& entry : entries_) {
+			if (entry.base == a_base) {
+				entry.held = a_held;
+			}
+		}
+	}
+
+	void Undone::Shift(const Event& a_event)
+	{
+		const auto change = a_event.to == kPlayer ? a_event.count : (a_event.from == kPlayer ? -a_event.count : 0);
+		for (auto& entry : entries_) {
+			if (entry.base == a_event.base) {
+				entry.held += change;
+			}
+		}
+	}
+
+	Finding Undone::CheckGold(const std::vector<Event>& a_loose, FormID a_knownChest) const
+	{
+		if (entries_.empty() || a_loose.empty()) {
+			return {};
+		}
+		std::int32_t received = 0;
+		std::int32_t paid = 0;
+		std::int32_t chestIn = 0;
+		std::int32_t chestOut = 0;
+		FormID       chest = 0;
+		bool         oneChest = true;
+		for (const auto& event : a_loose) {
+			if (event.from == 0 && event.to == kPlayer) {
+				received += event.count;
+			} else if (event.from == kPlayer && event.to == 0) {
+				paid += event.count;
+			} else {
+				const auto side = event.from == 0 ? event.to : event.from;
+				oneChest = oneChest && (!chest || side == chest);
+				chest = side;
+				(event.from == 0 ? chestIn : chestOut) += event.count;
+			}
+		}
+		const Finding doubt{ Backing::kDoubt, {} };
+		const bool    sale = received > 0 && received == chestOut && !paid && !chestIn;
+		const bool    purchase = paid > 0 && paid == chestIn && !received && !chestOut;
+		if ((!sale && !purchase) || !oneChest || unpaid_) {
+			return doubt;
+		}
+		// What is still open over an undo goes the other way round: a sale box
+		// for what was bought, a purchase box for what was sold.
+		for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
+			if (it->sale == sale) {
+				continue;
+			}
+			const auto known = it->chest ? it->chest : a_knownChest;
+			if (known && known != chest) {
+				return doubt;
+			}
+			Finding out{ Backing::kUnbacked, {} };
+			out.reversal.grid = true;
+			out.reversal.sale = sale;
+			out.reversal.base = it->base;
+			out.reversal.other = chest;
+			out.reversal.gold = sale ? received : paid;
+			out.reversal.goldOther = chest;
+			out.reversal.chestGold = out.reversal.gold;
+			return out;
+		}
+		return doubt;
+	}
+
+	Finding Undone::CheckTrade(const Trade& a_trade, std::int32_t a_held) const
+	{
+		const auto watched = std::ranges::find(entries_, a_trade.base, &Entry::base);
+		if (watched == entries_.end()) {
+			return {};
+		}
+		const auto change = a_trade.sale ? watched->held - a_held : a_held - watched->held;
+		const auto moved = std::clamp(change, 0, a_trade.count);
+		bool       overpaid = false;
+		// Only part of the undone quantity left, at more per unit than it was
+		// bought for: no honest sale pays that. The other way round says nothing,
+		// since a purchase always costs more than a sale pays. A special copy
+		// may be worth anything.
+		if (a_trade.sale && a_trade.moved.empty()) {
+			for (const auto& entry : entries_) {
+				if (entry.base == a_trade.base && !entry.sale && entry.gold > 0 && a_trade.count < entry.count &&
+					std::int64_t{ a_trade.gold } * entry.count > std::int64_t{ entry.gold } * a_trade.count) {
+					overpaid = true;
+				}
+			}
+		}
+		if (moved == a_trade.count && !overpaid) {
+			return {};
+		}
+		if (a_trade.gold <= 0 || a_trade.gold != a_trade.chestGold) {
+			return { Backing::kDoubt, {} };
+		}
+		Finding out{ Backing::kUnbacked, a_trade };
+		out.reversal.count = moved;
+		return out;
+	}
+
+	void Undone::Clear()
+	{
+		entries_.clear();
+		unpaid_ = false;
+	}
+
+	bool IsTypingKey(std::uint32_t a_scanCode)
+	{
+		// Digit row and numpad, the three letter rows, space, backspace, delete.
+		constexpr std::pair<std::uint32_t, std::uint32_t> ranges[] = { { 0x02, 0x0B }, { 0x0E, 0x0E },
+			{ 0x10, 0x19 }, { 0x1E, 0x26 }, { 0x2C, 0x32 }, { 0x39, 0x39 }, { 0x47, 0x49 }, { 0x4B, 0x4D },
+			{ 0x4F, 0x52 }, { 0xD3, 0xD3 } };
+		return std::ranges::any_of(ranges, [&](const auto& a_range) {
+			return a_scanCode >= a_range.first && a_scanCode <= a_range.second;
+		});
+	}
+
 	bool CompleteWithGold(Trade& a_trade, const Event& a_event)
 	{
 		if (a_event.base != kGold || a_trade.gold != 0 || a_event.count <= 0) {
@@ -221,8 +437,10 @@ namespace BR::Core
 		// A loose item has no shelf to return to: it goes to the chest that took
 		// the gold, or to the one seen in earlier trades.
 		const auto other = a_trade.other ? a_trade.other : (a_trade.goldOther ? a_trade.goldOther : a_knownChest);
-		const auto goldOther = a_trade.goldOther ? a_trade.goldOther : other;
-		if (!other) {
+		// In the grid the item may sit with the shopkeeper, who does not take the
+		// gold: only a chest seen in a gold event will do.
+		const auto goldOther = a_trade.goldOther ? a_trade.goldOther : (a_trade.grid ? a_knownChest : other);
+		if (!other || (a_trade.grid && a_trade.gold > 0 && !goldOther)) {
 			plan.refusal = Refusal::kNoDestination;
 			return plan;
 		}

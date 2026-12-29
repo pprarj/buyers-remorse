@@ -25,6 +25,8 @@ returns. Press again for the one before.
   save or start a new game. Nothing is written to the save.
 - The key does nothing while a text field, the quantity slider or a confirmation
   box is open.
+- The vendor screen of [Grid Inventory](https://www.nexusmods.com/skyrimspecialedition/mods/188733) works too, but shows no button hint. There the keyboard key acts after a short pause and is ignored while you are typing, so it does not fire from its search field.
+- Grid Inventory's own quantity and confirmation boxes do not hold the key back. If you confirm one that was open over an undo, the gold it moves for items you no longer have is given back. A box for more items than you still have may not always be caught: closing it before undoing is the safe way.
 - With a trade to undo, the vendor's button bar shows "Undo Sale" or "Undo
   Purchase" with the key. This needs a menu that builds its bar the way SkyUI's
   does; on any other it is simply not shown.

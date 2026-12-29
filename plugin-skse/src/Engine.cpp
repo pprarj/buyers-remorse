@@ -1,14 +1,18 @@
-// Engine layer: watches the barter menu, the container events and the undo key,
-// and moves items and gold. The rules live in core/.
+// Engine layer: watches the vendor screen (the game's barter menu or the Grid
+// Inventory one), the container events and the undo key, and moves items and
+// gold. The rules live in core/.
 
 #include "Engine.h"
 
 #include "BarHint.h"
+#include "GridInventory.h"
 #include "Page.h"
 #include "Settings.h"
 #include "core/Core.h"
 
+#include <chrono>
 #include <mutex>
+#include <thread>
 
 namespace BR::Engine
 {
@@ -33,6 +37,18 @@ namespace BR::Engine
 		Place  place;
 
 		std::map<FormID, FormID> chests;  // vendor -> chest seen in its trades
+
+		// Grid Inventory, when installed. Its vendor screen is a session of its
+		// own: the barter menu is closed all along.
+		const Grid::HostServices* gridHost = nullptr;
+		bool                      gridAnswered = false;  // a version was logged
+		GridAssembler             gridAssembler;
+		bool                      gridOpen = false;
+		bool                      gridClosing = false;  // closed, last events may still come
+		std::uint32_t             gridSession = 0;
+		Undone                    undone;  // undos of this grid session
+		TypingGate                typing;
+		std::uint32_t             epoch = 0;  // changes when the history is cleared
 
 		// The player's side of the last settled moment, to tell which copies
 		// moved and how much Speech experience a trade gave.
@@ -246,6 +262,9 @@ namespace BR::Engine
 			Detail("history cleared reason={} trades={}", a_why, history.Total());
 			history.Clear();
 			assembler.Clear();
+			gridAssembler.Clear();
+			undone.Clear();
+			++epoch;
 			lastIsOpen = false;
 		}
 
@@ -265,8 +284,82 @@ namespace BR::Engine
 			place = now;
 		}
 
+		// Fills what only the inventories can tell; returns them as they are now.
+		Snapshot Inspect(Trade& a_trade)
+		{
+			auto after = TakeSnapshot();
+			a_trade.moved = a_trade.sale ? Difference(snapshot.special[a_trade.base], after.special[a_trade.base]) :
+			                               Difference(after.special[a_trade.base], snapshot.special[a_trade.base]);
+			a_trade.before = snapshot.speech;
+			history.CloseGain(vendor, snapshot.speech);
+			return after;
+		}
+
+		// Puts an inspected trade in the history.
+		void Record(Trade a_trade, Snapshot after)
+		{
+			// In the grid the item may come from the shopkeeper: only the gold
+			// tells which the chest is.
+			if (const auto chest = a_trade.goldOther || a_trade.grid ? a_trade.goldOther : a_trade.other) {
+				chests[vendor] = chest;
+			}
+			Detail("trade kind={} item={:08X} count={} gold={} other={:08X} gold_other={:08X} special={} "
+				   "player_gold={} other_gold={} xp_before={:.4f} xp_now={:.4f} level={:.0f} history={} "
+				   "level_base={:.0f} level_data={:.0f} screen={}",
+				a_trade.sale ? "sale" : "purchase", a_trade.base, a_trade.count, a_trade.gold, a_trade.other,
+				a_trade.goldOther, a_trade.moved.size(), Gold(kPlayer), Gold(chests[vendor]), a_trade.before.xp,
+				after.speech.xp, after.speech.level, history.Size(vendor) + 1, after.speech.level, SkillDataLevel(),
+				a_trade.grid ? "grid" : "game");
+			undone.Traded(a_trade);
+			history.Record(vendor, std::move(a_trade));
+			snapshot = std::move(after);
+			BarHint::Queue();
+
+			if (!noticeShown) {
+				noticeShown = true;
+				Notify(fmt::format("Buyer's Remorse: press {} to undo a trade", ComboName(Settings::Get())));
+			}
+		}
+
+		void Reject(Trade a_trade);  // below, with the undo it shares
+
+		void SettleGrid()
+		{
+			auto       trade = gridAssembler.Settle();
+			const auto loose = gridAssembler.TakeLoose();
+			// Loose gold came before any item of this moment.
+			if (auto finding = undone.CheckGold(loose, chests[vendor]); finding.backing == Backing::kUnbacked) {
+				finding.reversal.before = snapshot.speech;
+				Reject(std::move(finding.reversal));
+			} else if (finding.backing == Backing::kDoubt) {
+				SKSE::log::warn("grid gold with no item left alone: {} event(s), first from={:08X} to={:08X} count={}",
+					loose.size(), loose.front().from, loose.front().to, loose.front().count);
+			}
+			if (!trade) {
+				return;
+			}
+			if (trade->gold != trade->chestGold) {
+				SKSE::log::warn("grid trade item={:08X}: player gold {} and chest gold {} differ", trade->base,
+					trade->gold, trade->chestGold);
+			}
+			auto after = Inspect(*trade);
+			if (undone.Armed()) {
+				auto finding = undone.CheckTrade(*trade, Look(kPlayer, trade->base).total);
+				if (finding.backing == Backing::kUnbacked) {
+					return Reject(std::move(finding.reversal));
+				}
+				if (finding.backing == Backing::kDoubt) {
+					SKSE::log::warn("grid trade item={:08X} moved less than it says: left alone", trade->base);
+				}
+			}
+			Record(std::move(*trade), std::move(after));
+		}
+
 		void Settle()
 		{
+			if (gridOpen) {
+				return SettleGrid();
+			}
 			if (assembler.Empty()) {
 				return;
 			}
@@ -285,29 +378,9 @@ namespace BR::Engine
 				return;
 			}
 
-			auto after = TakeSnapshot();
-			trade->moved = trade->sale ? Difference(snapshot.special[trade->base], after.special[trade->base]) :
-			                             Difference(after.special[trade->base], snapshot.special[trade->base]);
-			trade->before = snapshot.speech;
-			history.CloseGain(vendor, snapshot.speech);
-			if (const auto chest = trade->goldOther ? trade->goldOther : trade->other) {
-				chests[vendor] = chest;
-			}
-			Detail("trade kind={} item={:08X} count={} gold={} other={:08X} gold_other={:08X} special={} "
-				   "player_gold={} other_gold={} xp_before={:.4f} xp_now={:.4f} level={:.0f} history={} "
-				   "level_base={:.0f} level_data={:.0f}",
-				trade->sale ? "sale" : "purchase", trade->base, trade->count, trade->gold, trade->other,
-				trade->goldOther, trade->moved.size(), Gold(kPlayer), Gold(chests[vendor]), trade->before.xp,
-				after.speech.xp, after.speech.level, history.Size(vendor) + 1, after.speech.level, SkillDataLevel());
-			history.Record(vendor, std::move(*trade));
+			auto after = Inspect(*trade);
+			Record(std::move(*trade), std::move(after));
 			lastIsOpen = true;
-			snapshot = std::move(after);
-			BarHint::Queue();
-
-			if (!noticeShown) {
-				noticeShown = true;
-				Notify(fmt::format("Buyer's Remorse: press {} to undo a trade", ComboName(Settings::Get())));
-			}
 		}
 
 		// ---- undo -----------------------------------------------------------
@@ -361,6 +434,25 @@ namespace BR::Engine
 			return signals.Reason();
 		}
 
+		// The Grid's quantity and confirmation boxes are not in its interface, so
+		// only the game's own windows can be told apart.
+		const char* GridBusy()
+		{
+			const auto ui = RE::UI::GetSingleton();
+			if (!ui) {
+				return "no_menu_state";
+			}
+			if (ui->IsMenuOpen(RE::MessageBoxMenu::MENU_NAME)) {
+				return "message_box";
+			}
+			return ui->IsMenuOpen(RE::Console::MENU_NAME) ? "console" : nullptr;
+		}
+
+		bool VendorOpen()
+		{
+			return menuOpen || (gridOpen && !gridClosing);
+		}
+
 		void Move(FormID a_from, FormID a_to, RE::TESBoundObject* a_object, std::int32_t a_count,
 			RE::ExtraDataList* a_list)
 		{
@@ -410,11 +502,26 @@ namespace BR::Engine
 			}
 		}
 
+		// The player's totals of the items undone in this session.
+		void Reread()
+		{
+			for (const auto base : undone.Bases()) {
+				undone.SetHeld(base, Look(kPlayer, base).total);
+			}
+		}
+
 		// The inventories changed by our own hand.
 		void AfterUndo()
 		{
 			snapshot = TakeSnapshot();
-			RefreshMenu();
+			Reread();
+			// The grid draws from its own cache and the barter menu is closed
+			// under it: its rebuild request replaces the inventory messages.
+			if (gridOpen && gridHost) {
+				gridHost->RequestRebuild();
+			} else {
+				RefreshMenu();
+			}
 			// Marks still unmatched after this frame never will be.
 			SKSE::GetTaskInterface()->AddTask([] {
 				const std::scoped_lock later(lock);
@@ -424,11 +531,85 @@ namespace BR::Engine
 			});
 		}
 
+		// Gives back the item, when one moved, then the gold, then the Speech
+		// experience. Nothing moves when it is refused, except for kNotMoved.
+		Refusal Revert(const Trade& a_trade, const Plan& a_plan)
+		{
+			const auto gold = RE::TESForm::LookupByID<RE::TESBoundObject>(kGold);
+			if (!gold || (a_plan.gold > 0 && (!Ref(a_plan.goldFrom) || !Ref(a_plan.goldTo)))) {
+				return Refusal::kNoDestination;
+			}
+			const auto payerGold = a_plan.gold > 0 ? Gold(a_plan.goldFrom) : 0;
+			if (a_trade.count <= 0) {
+				if (payerGold < a_plan.gold) {
+					return Refusal::kNoGold;
+				}
+			} else {
+				const auto object = RE::TESForm::LookupByID<RE::TESBoundObject>(a_trade.base);
+				if (!object || !Ref(a_plan.itemFrom) || !Ref(a_plan.itemTo)) {
+					return Refusal::kNoDestination;
+				}
+				std::vector<RE::ExtraDataList*> lists;
+				const auto                      source = Look(a_plan.itemFrom, a_trade.base, &lists);
+				const auto                      decision = Decide(a_trade, source, payerGold);
+				if (decision.refusal == Refusal::kInstanceGone) {
+					SKSE::log::info("{}", DescribeSearch(a_trade, a_plan.itemFrom));
+				} else if (decision.refusal == Refusal::kNone && !a_trade.moved.empty() && Settings::DetailedLog()) {
+					SKSE::log::info("{}", DescribeSearch(a_trade, a_plan.itemFrom));
+				}
+				if (decision.refusal != Refusal::kNone) {
+					return decision.refusal;
+				}
+				const auto held = Look(a_plan.itemTo, a_trade.base).total;
+				for (const auto& part : decision.parts) {
+					Move(a_plan.itemFrom, a_plan.itemTo, object, part.count,
+						part.special < 0 ? nullptr : lists[static_cast<std::size_t>(part.special)]);
+				}
+				// No gold moves for an item that did not arrive.
+				if (const auto arrived = Look(a_plan.itemTo, a_trade.base).total - held; arrived < a_trade.count) {
+					Detail("move failed item={:08X} wanted={} arrived={}", a_trade.base, a_trade.count, arrived);
+					return Refusal::kNotMoved;
+				}
+			}
+			Move(a_plan.goldFrom, a_plan.goldTo, gold, a_plan.gold, nullptr);
+			const auto xp = RemoveGain(a_trade, ReadSpeech());
+			if (const auto data = SpeechData(); data && xp) {
+				data->xp = *xp;
+			}
+			return Refusal::kNone;
+		}
+
+		// A trade the grid should not have made is taken back, one task later:
+		// this may be running inside a container event. It never enters the
+		// history.
+		void Reject(Trade a_trade)
+		{
+			const auto now = ReadSpeech();
+			a_trade.gain = now.level == a_trade.before.level ? std::max(0.0f, now.xp - a_trade.before.xp) : 0.0f;
+			a_trade.gainKnown = true;
+			history.CloseGain(vendor, a_trade.before);
+			SKSE::GetTaskInterface()->AddTask([trade = std::move(a_trade), when = epoch] {
+				const std::scoped_lock later(lock);
+				if (when != epoch) {
+					return;
+				}
+				const auto refusal = Revert(trade, Route(trade, trade.goldOther));
+				if (refusal == Refusal::kNone) {
+					SKSE::log::info("grid unbacked trade reversed item={:08X} gold={} kind={}", trade.base, trade.gold,
+						trade.sale ? "sale" : "purchase");
+				} else {
+					SKSE::log::warn("grid unbacked trade not reversed item={:08X} gold={} reason={}", trade.base,
+						trade.gold, ToString(refusal));
+				}
+				AfterUndo();
+			});
+		}
+
 		// a_input: the device that asked, for the log.
 		void Undo(const char* a_input)
 		{
 			const std::scoped_lock guard(lock);
-			if (!menuOpen) {
+			if (!VendorOpen()) {
 				Detail("key ignored reason=menu_closed input={}", a_input);
 				return;
 			}
@@ -436,7 +617,7 @@ namespace BR::Engine
 				Detail("key ignored reason=framework_window input={}", a_input);
 				return;
 			}
-			if (const auto why = MenuBusy()) {
+			if (const auto why = gridOpen ? GridBusy() : MenuBusy()) {
 				Detail("key ignored reason={} input={}", why, a_input);
 				return;
 			}
@@ -452,59 +633,36 @@ namespace BR::Engine
 
 			const auto plan = Route(trade, chests[vendor]);
 			const auto object = RE::TESForm::LookupByID<RE::TESBoundObject>(trade.base);
-			const auto gold = RE::TESForm::LookupByID<RE::TESBoundObject>(kGold);
 			// A refusal below may drop the trade, and the button with it.
 			BarHint::Queue();
 			if (plan.refusal != Refusal::kNone) {
 				return Refuse(plan.refusal, trade, plan);
 			}
-			if (!object || !gold || !Ref(plan.itemFrom) || !Ref(plan.itemTo)) {
+			if (!object) {
 				return Refuse(Refusal::kNoDestination, trade, plan);
-			}
-			if (plan.gold > 0 && (!Ref(plan.goldFrom) || !Ref(plan.goldTo))) {
-				return Refuse(Refusal::kNoDestination, trade, plan);
-			}
-
-			std::vector<RE::ExtraDataList*> lists;
-			const auto                      source = Look(plan.itemFrom, trade.base, &lists);
-			const auto decision = Decide(trade, source, plan.gold > 0 ? Gold(plan.goldFrom) : 0);
-			if (decision.refusal == Refusal::kInstanceGone) {
-				SKSE::log::info("{}", DescribeSearch(trade, plan.itemFrom));
-			} else if (decision.refusal == Refusal::kNone && !trade.moved.empty() && Settings::DetailedLog()) {
-				SKSE::log::info("{}", DescribeSearch(trade, plan.itemFrom));
-			}
-			if (decision.refusal != Refusal::kNone) {
-				return Refuse(decision.refusal, trade, plan);
 			}
 
 			const auto playerGold = Gold(kPlayer);
 			const auto otherID = plan.goldFrom == kPlayer ? plan.goldTo : plan.goldFrom;
 			const auto otherGold = Gold(otherID);
-			const auto held = Look(plan.itemTo, trade.base).total;
-			for (const auto& part : decision.parts) {
-				Move(plan.itemFrom, plan.itemTo, object, part.count,
-					part.special < 0 ? nullptr : lists[static_cast<std::size_t>(part.special)]);
-			}
-			// No gold moves for an item that did not arrive.
-			if (const auto arrived = Look(plan.itemTo, trade.base).total - held; arrived < trade.count) {
-				Detail("move failed item={:08X} wanted={} arrived={}", trade.base, trade.count, arrived);
-				Refuse(Refusal::kNotMoved, trade, plan);
-				AfterUndo();
+			const auto now = ReadSpeech();
+			const bool levelKept = RemoveGain(trade, now).has_value();
+			if (const auto refusal = Revert(trade, plan); refusal != Refusal::kNone) {
+				Refuse(refusal, trade, plan);
+				if (refusal == Refusal::kNotMoved) {
+					AfterUndo();
+				}
 				return;
 			}
-			Move(plan.goldFrom, plan.goldTo, gold, plan.gold, nullptr);
 			history.Pop(vendor);
-
-			const auto now = ReadSpeech();
-			const auto xp = RemoveGain(trade, now);
-			if (const auto data = SpeechData(); data && xp) {
-				data->xp = *xp;
+			if (gridOpen) {
+				undone.Add(trade, trade.goldOther ? trade.goldOther : chests[vendor], Look(kPlayer, trade.base).total);
 			}
 			Detail("undo input={} kind={} item={:08X} count={} gold={} special={} player_gold={}->{} other_gold={}->{} "
 				   "xp={:.4f}->{:.4f} level_kept={} history={} level_base={:.0f} level_data={:.0f}",
 				a_input, trade.sale ? "sale" : "purchase", trade.base, trade.count, trade.gold, trade.moved.size(),
 				playerGold,
-				Gold(kPlayer), otherGold, Gold(otherID), now.xp, ReadSpeech().xp, xp.has_value(), history.Size(vendor),
+				Gold(kPlayer), otherGold, Gold(otherID), now.xp, ReadSpeech().xp, levelKept, history.Size(vendor),
 				now.level, SkillDataLevel());
 
 			AfterUndo();
@@ -524,26 +682,115 @@ namespace BR::Engine
 					return RE::BSEventNotifyControl::kContinue;
 				}
 				const Event event{ a_event->oldContainer, a_event->newContainer, a_event->baseObj, a_event->itemCount };
-				if (expected.Consume(event) || !menuOpen || !Assembler::IsTradeEvent(event)) {
+				if (gridOpen) {
+					Detail("grid event from={:08X} to={:08X} base={:08X} count={}", event.from, event.to, event.base,
+						event.count);
+				}
+				if (expected.Consume(event)) {
 					return RE::BSEventNotifyControl::kContinue;
 				}
-				if (assembler.NeedsSettle(event)) {
-					Settle();
+				bool first = false;
+				if (gridOpen) {
+					if (!GridAssembler::IsTradeEvent(event)) {
+						undone.Shift(event);
+						return RE::BSEventNotifyControl::kContinue;
+					}
+					if (gridAssembler.NeedsSettle(event)) {
+						Settle();
+					}
+					const bool empty = gridAssembler.Empty();
+					gridAssembler.Add(event);
+					first = empty && !gridAssembler.Empty();
+				} else {
+					if (!menuOpen || !Assembler::IsTradeEvent(event)) {
+						return RE::BSEventNotifyControl::kContinue;
+					}
+					if (assembler.NeedsSettle(event)) {
+						Settle();
+					}
+					first = assembler.Empty();
+					assembler.Add(event);
 				}
-				const bool first = assembler.Empty();
-				assembler.Add(event);
 				if (first) {
 					SKSE::GetTaskInterface()->AddTask([] {
 						const std::scoped_lock later(lock);
 						Settle();
+						Reread();
 					});
 				}
 				return RE::BSEventNotifyControl::kContinue;
 			}
 		};
 
+		void EndGridSession()
+		{
+			if (!gridOpen) {
+				return;
+			}
+			Settle();
+			history.CloseGain(vendor, ReadSpeech());
+			gridOpen = false;
+			gridClosing = false;
+			gridAssembler.Clear();
+			undone.Clear();
+			expected.Expire();
+			Detail("grid session end vendor={:08X} history={}", vendor, history.Size(vendor));
+		}
+
+		void OnGridMenu(bool a_opening)
+		{
+			if (!a_opening) {
+				if (!gridOpen) {
+					return;
+				}
+				// The grid runs its queued transfers while it closes: the session
+				// ends one task later, so those still count.
+				Settle();
+				gridClosing = true;
+				SKSE::GetTaskInterface()->AddTask([session = gridSession] {
+					const std::scoped_lock later(lock);
+					if (gridClosing && session == gridSession) {
+						EndGridSession();
+					}
+				});
+				return;
+			}
+			if (!gridHost) {
+				return;
+			}
+			EndGridSession();
+			// Both are cleared before the menu closes, so they are read here.
+			const auto kind = gridHost->PartnerKind();
+			const auto partner = gridHost->PartnerRef();
+			Detail("grid open kind={} partner={:08X}", kind, partner);
+			if (kind != Grid::kPartnerMerchant || !partner) {
+				return;
+			}
+			++gridSession;
+			gridOpen = true;
+			menuOpen = false;
+			lastIsOpen = false;
+			vendor = partner;
+			assembler.Clear();
+			gridAssembler.Clear();
+			undone.Clear();
+			expected.Expire();
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			EnterPlace(player ? player->GetParentCell() : nullptr);
+			snapshot = TakeSnapshot();
+			Detail("grid session start vendor={:08X} history={}", vendor, history.Size(vendor));
+		}
+
 		void OnMenu(bool a_opening)
 		{
+			// Grid Inventory closes the barter menu to show its own screen, and
+			// later repeats that close: neither one touches a grid session.
+			if (!a_opening && gridOpen) {
+				return;
+			}
+			if (a_opening) {
+				EndGridSession();
+			}
 			if (!a_opening) {
 				Settle();
 				history.CloseGain(vendor, ReadSpeech());
@@ -577,6 +824,9 @@ namespace BR::Engine
 				if (a_event && a_event->menuName == RE::BarterMenu::MENU_NAME) {
 					const std::scoped_lock guard(lock);
 					OnMenu(a_event->opening);
+				} else if (a_event && a_event->menuName == Grid::kMenuName) {
+					const std::scoped_lock guard(lock);
+					OnGridMenu(a_event->opening);
 				}
 				return RE::BSEventNotifyControl::kContinue;
 			}
@@ -596,6 +846,37 @@ namespace BR::Engine
 			}
 		};
 
+		std::int64_t NowMs()
+		{
+			using namespace std::chrono;
+			return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+		}
+
+		// The keyboard in the grid: the undo waits, so that a letter typed in its
+		// search field does not undo anything. The wait is on a thread of its
+		// own, and the undo runs back on the game's.
+		void UndoAfterTyping()
+		{
+			const auto ticket = typing.Press(NowMs());
+			if (!ticket) {
+				Detail("key ignored reason=typing input=keyboard");
+				return;
+			}
+			std::thread([ticket = *ticket, session = gridSession] {
+				std::this_thread::sleep_for(std::chrono::milliseconds(kTypingWaitMs));
+				SKSE::GetTaskInterface()->AddTask([ticket, session] {
+					const std::scoped_lock later(lock);
+					if (!gridOpen || gridClosing || session != gridSession) {
+						Detail("key ignored reason=menu_closed input=keyboard");
+					} else if (!typing.Confirm(ticket)) {
+						Detail("key ignored reason=typing input=keyboard");
+					} else {
+						Undo("keyboard");
+					}
+				});
+			}).detach();
+		}
+
 		struct InputSink : RE::BSTEventSink<RE::InputEvent*>
 		{
 			RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* a_events,
@@ -611,6 +892,9 @@ namespace BR::Engine
 					const std::scoped_lock guard(lock);
 					const auto  config = Settings::Get();
 					const char* input = nullptr;
+					if (device == RE::INPUT_DEVICE::kKeyboard && code != config.key && IsTypingKey(code)) {
+						typing.Typed(NowMs());
+					}
 					if (device == RE::INPUT_DEVICE::kKeyboard && code == config.key) {
 						const auto devices = RE::BSInputDeviceManager::GetSingleton();
 						const auto keyboard = devices ? devices->GetKeyboard() : nullptr;
@@ -619,7 +903,10 @@ namespace BR::Engine
 							return keyboard && (keyboard->GetRuntimeData().curState[a_code] & 0x80) != 0;
 						});
 						if (!KeyPressMatches(config, code, held)) {
-							if (menuOpen) {
+							if (IsTypingKey(code)) {
+								typing.Typed(NowMs());
+							}
+							if (VendorOpen()) {
 								Detail("key ignored reason=modifiers input=keyboard held={} wanted={}", held,
 									config.modifiers);
 							}
@@ -632,12 +919,14 @@ namespace BR::Engine
 						continue;
 					}
 					const auto controls = RE::ControlMap::GetSingleton();
-					if (!menuOpen) {
+					if (!VendorOpen()) {
 						Detail("key ignored reason=menu_closed input={}", input);
 					} else if (Page::Busy()) {
 						Detail("key ignored reason=framework_window input={}", input);
 					} else if (controls && controls->GetRuntimeData().textEntryCount > 0) {
 						Detail("key ignored reason=text_entry input={}", input);
+					} else if (gridOpen && device == RE::INPUT_DEVICE::kKeyboard) {
+						UndoAfterTyping();
 					} else {
 						SKSE::GetTaskInterface()->AddTask([input] { Undo(input); });
 					}
@@ -645,6 +934,27 @@ namespace BR::Engine
 				return RE::BSEventNotifyControl::kContinue;
 			}
 		};
+
+		// Messages from any plugin: their type numbers belong to the sender, so
+		// nothing but the Grid's own four-character code is looked at.
+		void OnPluginMessage(SKSE::MessagingInterface::Message* a_message)
+		{
+			if (!a_message || a_message->type != Grid::kMsgHostReady) {
+				return;
+			}
+			const std::scoped_lock guard(lock);
+			gridAnswered = true;
+			const auto ready = static_cast<const Grid::HostReady*>(a_message->data);
+			if (!ready || a_message->dataLen != sizeof(Grid::HostReady) || ready->structSize != sizeof(Grid::HostReady) ||
+				ready->abiVersion != Grid::kABIVersion || !ready->services ||
+				ready->services->structSize != sizeof(Grid::HostServices) ||
+				ready->services->abiVersion != Grid::kABIVersion) {
+				SKSE::log::warn("Grid Inventory found with an unknown interface version: its screen is not supported");
+				return;
+			}
+			gridHost = ready->services;
+			SKSE::log::info("Grid Inventory interface v{} found", Grid::kABIVersion);
+		}
 
 		void OnMessage(SKSE::MessagingInterface::Message* a_message)
 		{
@@ -659,6 +969,9 @@ namespace BR::Engine
 				Page::Register();
 				RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(&containerSink);
 				RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(&menuSink);
+				if (!gridAnswered) {
+					SKSE::log::info("no Grid Inventory interface: the game's barter menu only");
+				}
 				break;
 			case SKSE::MessagingInterface::kInputLoaded:
 				RE::BSInputDeviceManager::GetSingleton()->AddEventSink(&inputSink);
@@ -666,6 +979,8 @@ namespace BR::Engine
 			case SKSE::MessagingInterface::kPreLoadGame:
 			case SKSE::MessagingInterface::kNewGame:
 				menuOpen = false;
+				gridOpen = false;
+				gridClosing = false;
 				place = {};
 				chests.clear();
 				expected.Expire();
@@ -693,7 +1008,15 @@ namespace BR::Engine
 		const auto config = Settings::Get();
 		Detail("config key={:#x} modifiers={} gamepad={:#x} notices={}", config.key, config.modifiers, config.gamepad,
 			config.notices);
-		return SKSE::GetMessagingInterface()->RegisterListener(OnMessage);
+		const auto messaging = SKSE::GetMessagingInterface();
+		if (!messaging->RegisterListener(OnMessage)) {
+			return false;
+		}
+		// A second listener, for what other plugins send.
+		if (!messaging->RegisterListener(nullptr, OnPluginMessage)) {
+			SKSE::log::warn("no plugin message listener: the Grid Inventory screen is not supported");
+		}
+		return true;
 	}
 
 	std::optional<bool> NextUndoIsSale()
